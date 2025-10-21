@@ -37,6 +37,74 @@ class AuthHandler(object):
         type strings with the most preferred challenge listed first
 
     """
+
+    def _respond(self, resp, best_effort):
+        """Send/Receive confirmation of all challenges.
+
+        .. note:: This method also cleans up the auth_handler state.
+
+        """
+        # TODO: chall_update is a dirty hack to get around acme-spec #105
+        chall_update = dict()
+        active_achalls = self._send_responses(self.achalls,
+                                              resp, chall_update)
+
+        # Check for updated status...
+        try:
+            self._poll_challenges(chall_update, best_effort)
+        finally:
+            # This removes challenges from self.achalls
+            self._cleanup_challenges(active_achalls)
+
+    def _find_updated_challb(self, authzr, achall):  # pylint: disable=no-self-use
+        """Find updated challenge body within Authorization Resource.
+
+        .. warning:: This assumes only one instance of type of challenge in
+            each challenge resource.
+
+        :param .AuthorizationResource authzr: Authorization Resource
+        :param .AnnotatedChallenge achall: Annotated challenge for which
+            to get status
+
+        """
+        for authzr_challb in authzr.body.challenges:
+            if type(authzr_challb.chall) is type(achall.challb.chall):  # noqa
+                return authzr_challb
+        raise errors.AuthorizationError(
+            "Target challenge not found in authorization resource")
+
+    def _handle_check(self, domain, achalls):
+        """Returns tuple of ('completed', 'failed')."""
+        completed = []
+        failed = []
+
+        self.authzr[domain], _ = self.acme.poll(self.authzr[domain])
+        if self.authzr[domain].body.status == messages.STATUS_VALID:
+            return achalls, []
+
+        # Note: if the whole authorization is invalid, the individual failed
+        #     challenges will be determined here...
+        for achall in achalls:
+            updated_achall = achall.update(challb=self._find_updated_challb(
+                self.authzr[domain], achall))
+
+            # This does nothing for challenges that have yet to be decided yet.
+            if updated_achall.status == messages.STATUS_VALID:
+                completed.append((achall, updated_achall))
+            elif updated_achall.status == messages.STATUS_INVALID:
+                failed.append((achall, updated_achall))
+
+        return completed, failed
+
+    def _send_responses(self, achalls, resps, chall_update):
+        """Send responses and make sure errors are handled.
+
+        :param dict chall_update: parameter that is updated to hold
+            authzr -> list of outstanding solved annotated challenges
+
+        """
+        """TODO: Implement this function"""
+        pass
     def __init__(self, auth, acme, account, pref_challs):
         self.auth = auth
         self.acme = acme
@@ -47,6 +115,28 @@ class AuthHandler(object):
 
         # List must be used to keep responses straight.
         self.achalls = []
+
+    def _challenge_factory(self, domain, path):
+        """Construct Namedtuple Challenges
+
+        :param str domain: domain of the enrollee
+
+        :param list path: List of indices from `challenges`.
+
+        :returns: achalls, list of challenge type
+            :class:`certbot.achallenges.Indexed`
+        :rtype: list
+
+        :raises .errors.Error: if challenge type is not recognized
+
+        """
+        achalls = []
+
+        for index in path:
+            challb = self.authzr[domain].body.challenges[index]
+            achalls.append(challb_to_achall(challb, self.account.key, domain))
+
+        return achalls
 
     def get_authorizations(self, domains, best_effort=False):
         """Retrieve all authorizations for challenges.
@@ -93,18 +183,23 @@ class AuthHandler(object):
 
         return retVal
 
-    def _choose_challenges(self, domains):
-        """Retrieve necessary challenges to satisfy server."""
-        logger.info("Performing the following challenges:")
-        for dom in domains:
-            path = gen_challenge_path(
-                self.authzr[dom].body.challenges,
-                self._get_chall_pref(dom),
-                self.authzr[dom].body.combinations)
+    def _cleanup_challenges(self, achall_list=None):
+        """Cleanup challenges.
 
-            dom_achalls = self._challenge_factory(
-                dom, path)
-            self.achalls.extend(dom_achalls)
+        If achall_list is not provided, cleanup all achallenges.
+
+        """
+        logger.info("Cleaning up challenges")
+
+        if achall_list is None:
+            achalls = self.achalls
+        else:
+            achalls = achall_list
+
+        if achalls:
+            self.auth.cleanup(achalls)
+            for achall in achalls:
+                self.achalls.remove(achall)
 
     def _solve_challenges(self):
         """Get Responses for challenges from authenticators."""
@@ -122,49 +217,40 @@ class AuthHandler(object):
 
         return resp
 
-    def _respond(self, resp, best_effort):
-        """Send/Receive confirmation of all challenges.
+    def _choose_challenges(self, domains):
+        """Retrieve necessary challenges to satisfy server."""
+        logger.info("Performing the following challenges:")
+        for dom in domains:
+            path = gen_challenge_path(
+                self.authzr[dom].body.challenges,
+                self._get_chall_pref(dom),
+                self.authzr[dom].body.combinations)
 
-        .. note:: This method also cleans up the auth_handler state.
+            dom_achalls = self._challenge_factory(
+                dom, path)
+            self.achalls.extend(dom_achalls)
 
-        """
-        # TODO: chall_update is a dirty hack to get around acme-spec #105
-        chall_update = dict()
-        active_achalls = self._send_responses(self.achalls,
-                                              resp, chall_update)
+    def _get_chall_pref(self, domain):
+        """Return list of challenge preferences.
 
-        # Check for updated status...
-        try:
-            self._poll_challenges(chall_update, best_effort)
-        finally:
-            # This removes challenges from self.achalls
-            self._cleanup_challenges(active_achalls)
-
-    def _send_responses(self, achalls, resps, chall_update):
-        """Send responses and make sure errors are handled.
-
-        :param dict chall_update: parameter that is updated to hold
-            authzr -> list of outstanding solved annotated challenges
+        :param str domain: domain for which you are requesting preferences
 
         """
-        active_achalls = []
-        for achall, resp in six.moves.zip(achalls, resps):
-            # This line needs to be outside of the if block below to
-            # ensure failed challenges are cleaned up correctly
-            active_achalls.append(achall)
-
-            # Don't send challenges for None and False authenticator responses
-            if resp is not None and resp:
-                self.acme.answer_challenge(achall.challb, resp)
-                # TODO: answer_challenge returns challr, with URI,
-                # that can be used in _find_updated_challr
-                # comparisons...
-                if achall.domain in chall_update:
-                    chall_update[achall.domain].append(achall)
-                else:
-                    chall_update[achall.domain] = [achall]
-
-        return active_achalls
+        chall_prefs = []
+        # Make sure to make a copy...
+        plugin_pref = self.auth.get_chall_pref(domain)
+        if self.pref_challs:
+            plugin_pref_types = set(chall.typ for chall in plugin_pref)
+            for typ in self.pref_challs:
+                if typ in plugin_pref_types:
+                    chall_prefs.append(challenges.Challenge.TYPES[typ])
+            if chall_prefs:
+                return chall_prefs
+            raise errors.AuthorizationError(
+                "None of the preferred challenges "
+                "are supported by the selected plugin")
+        chall_prefs.extend(plugin_pref)
+        return chall_prefs
 
     def _poll_challenges(
             self, chall_update, best_effort, min_sleep=3, max_rounds=15):
@@ -205,86 +291,6 @@ class AuthHandler(object):
             comp_domains.clear()
             rounds += 1
 
-    def _handle_check(self, domain, achalls):
-        """Returns tuple of ('completed', 'failed')."""
-        completed = []
-        failed = []
-
-        self.authzr[domain], _ = self.acme.poll(self.authzr[domain])
-        if self.authzr[domain].body.status == messages.STATUS_VALID:
-            return achalls, []
-
-        # Note: if the whole authorization is invalid, the individual failed
-        #     challenges will be determined here...
-        for achall in achalls:
-            updated_achall = achall.update(challb=self._find_updated_challb(
-                self.authzr[domain], achall))
-
-            # This does nothing for challenges that have yet to be decided yet.
-            if updated_achall.status == messages.STATUS_VALID:
-                completed.append((achall, updated_achall))
-            elif updated_achall.status == messages.STATUS_INVALID:
-                failed.append((achall, updated_achall))
-
-        return completed, failed
-
-    def _find_updated_challb(self, authzr, achall):  # pylint: disable=no-self-use
-        """Find updated challenge body within Authorization Resource.
-
-        .. warning:: This assumes only one instance of type of challenge in
-            each challenge resource.
-
-        :param .AuthorizationResource authzr: Authorization Resource
-        :param .AnnotatedChallenge achall: Annotated challenge for which
-            to get status
-
-        """
-        for authzr_challb in authzr.body.challenges:
-            if type(authzr_challb.chall) is type(achall.challb.chall):  # noqa
-                return authzr_challb
-        raise errors.AuthorizationError(
-            "Target challenge not found in authorization resource")
-
-    def _get_chall_pref(self, domain):
-        """Return list of challenge preferences.
-
-        :param str domain: domain for which you are requesting preferences
-
-        """
-        chall_prefs = []
-        # Make sure to make a copy...
-        plugin_pref = self.auth.get_chall_pref(domain)
-        if self.pref_challs:
-            plugin_pref_types = set(chall.typ for chall in plugin_pref)
-            for typ in self.pref_challs:
-                if typ in plugin_pref_types:
-                    chall_prefs.append(challenges.Challenge.TYPES[typ])
-            if chall_prefs:
-                return chall_prefs
-            raise errors.AuthorizationError(
-                "None of the preferred challenges "
-                "are supported by the selected plugin")
-        chall_prefs.extend(plugin_pref)
-        return chall_prefs
-
-    def _cleanup_challenges(self, achall_list=None):
-        """Cleanup challenges.
-
-        If achall_list is not provided, cleanup all achallenges.
-
-        """
-        logger.info("Cleaning up challenges")
-
-        if achall_list is None:
-            achalls = self.achalls
-        else:
-            achalls = achall_list
-
-        if achalls:
-            self.auth.cleanup(achalls)
-            for achall in achalls:
-                self.achalls.remove(achall)
-
     def verify_authzr_complete(self):
         """Verifies that all authorizations have been decided.
 
@@ -296,12 +302,6 @@ class AuthHandler(object):
             if (authzr.body.status != messages.STATUS_VALID and
                     authzr.body.status != messages.STATUS_INVALID):
                 raise errors.AuthorizationError("Incomplete authorizations")
-
-    def _challenge_factory(self, domain, path):
-        """Construct Namedtuple Challenges
-
-        :param str domain: domain of the enrollee
-
         :param list path: List of indices from `challenges`.
 
         :returns: achalls, list of challenge type
