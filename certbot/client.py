@@ -168,40 +168,6 @@ def register(config, account_storage, tos_cb=None):
 
     acc = account.Account(regr, key)
     account.report_new_account(config)
-    account_storage.save(acc, acme)
-
-    eff.handle_subscription(config)
-
-    return acc, acme
-
-
-def perform_registration(acme, config):
-    """
-    Actually register new account, trying repeatedly if there are email
-    problems
-
-    :param .IConfig config: Client configuration.
-    :param acme.client.Client client: ACME client object.
-
-    :returns: Registration Resource.
-    :rtype: `acme.messages.RegistrationResource`
-    """
-    try:
-        return acme.register(messages.NewRegistration.from_data(email=config.email))
-    except messages.Error as e:
-        if e.code == "invalidEmail" or e.code == "invalidContact":
-            if config.noninteractive_mode:
-                msg = ("The ACME server believes %s is an invalid email address. "
-                       "Please ensure it is a valid email and attempt "
-                       "registration again." % config.email)
-                raise errors.Error(msg)
-            else:
-                config.email = display_ops.get_email(invalid=True)
-                return perform_registration(acme, config)
-        else:
-            raise
-
-
 class Client(object):
     """Certbot's client.
 
@@ -235,64 +201,6 @@ class Client(object):
                 auth, self.acme, self.account, self.config.pref_challs)
         else:
             self.auth_handler = None
-
-    def obtain_certificate_from_csr(self, domains, csr, authzr=None):
-        """Obtain certificate.
-
-        Internal function with precondition that `domains` are
-        consistent with identifiers present in the `csr`.
-
-        :param list domains: Domain names.
-        :param .util.CSR csr: PEM-encoded Certificate Signing
-            Request. The key used to generate this CSR can be different
-            than `authkey`.
-        :param list authzr: List of
-            :class:`acme.messages.AuthorizationResource`
-
-        :returns: `.CertificateResource` and certificate chain (as
-            returned by `.fetch_chain`).
-        :rtype: tuple
-
-        """
-        if self.auth_handler is None:
-            msg = ("Unable to obtain certificate because authenticator is "
-                   "not set.")
-            logger.warning(msg)
-            raise errors.Error(msg)
-        if self.account.regr is None:
-            raise errors.Error("Please register with the ACME server first.")
-
-        logger.debug("CSR: %s, domains: %s", csr, domains)
-
-        if authzr is None:
-            authzr = self.auth_handler.get_authorizations(domains)
-
-        certr = self.acme.request_issuance(
-            jose.ComparableX509(
-                OpenSSL.crypto.load_certificate_request(OpenSSL.crypto.FILETYPE_PEM, csr.data)),
-                authzr)
-
-        notify = zope.component.getUtility(interfaces.IDisplay).notification
-        retries = 0
-        chain = None
-
-        while retries <= 1:
-            if retries:
-                notify('Failed to fetch chain, please check your network '
-                       'and continue', pause=True)
-            try:
-                chain = self.acme.fetch_chain(certr)
-                break
-            except acme_errors.Error:
-                logger.debug('Failed to fetch chain', exc_info=True)
-                retries += 1
-
-        if chain is None:
-            raise acme_errors.Error(
-                'Failed to fetch chain. You should not deploy the generated '
-                'certificate, please rerun the command for a new one.')
-
-        return certr, chain
 
     def obtain_certificate(self, domains):
         """Obtains a certificate from the ACME server.
@@ -361,8 +269,8 @@ class Client(object):
                 key.pem, crypto_util.dump_pyopenssl_chain(chain),
                 self.config)
 
-    def save_certificate(self, certr, chain_cert,
-                         cert_path, chain_path, fullchain_path):
+    def save_certificate(self, certr, chain_cert, cert_path, chain_path,
+        fullchain_path):
         """Saves the certificate received from the ACME server.
 
         :param certr: ACME "certificate" resource.
@@ -380,37 +288,8 @@ class Client(object):
         :raises IOError: If unable to find room to write the cert files
 
         """
-        for path in cert_path, chain_path, fullchain_path:
-            util.make_or_verify_dir(
-                os.path.dirname(path), 0o755, os.geteuid(),
-                self.config.strict_permissions)
-
-        cert_pem = OpenSSL.crypto.dump_certificate(
-            OpenSSL.crypto.FILETYPE_PEM, certr.body.wrapped)
-
-        cert_file, abs_cert_path = _open_pem_file('cert_path', cert_path)
-
-        try:
-            cert_file.write(cert_pem)
-        finally:
-            cert_file.close()
-        logger.info("Server issued certificate; certificate written to %s",
-                    abs_cert_path)
-
-        if not chain_cert:
-            return abs_cert_path, None, None
-        else:
-            chain_pem = crypto_util.dump_pyopenssl_chain(chain_cert)
-
-            chain_file, abs_chain_path =\
-                    _open_pem_file('chain_path', chain_path)
-            fullchain_file, abs_fullchain_path =\
-                    _open_pem_file('fullchain_path', fullchain_path)
-
-            _save_chain(chain_pem, chain_file)
-            _save_chain(cert_pem + chain_pem, fullchain_file)
-
-            return abs_cert_path, abs_chain_path, abs_fullchain_path
+        """TODO: Implement this function"""
+        pass
 
     def deploy_certificate(self, domains, privkey_path,
                            cert_path, chain_path, fullchain_path):
@@ -492,6 +371,69 @@ class Client(object):
 
     def apply_enhancement(self, domains, enhancement, options=None):
         """Applies an enhancement on all domains.
+
+        :param domains: list of ssl_vhosts
+        :type list of str
+
+        :param enhancement: name of enhancement, e.g. ensure-http-header
+        :type str
+
+        .. note:: when more options are need make options a list.
+        :param options: options to enhancement, e.g. Strict-Transport-Security
+        :type str
+
+        :raises .errors.PluginError: If Enhancement is not supported, or if
+            there is any other problem with the enhancement.
+
+
+        """
+        msg = ("We were unable to set up enhancement %s for your server, "
+               "however, we successfully installed your certificate."
+               % (enhancement))
+        with error_handler.ErrorHandler(self._recovery_routine_with_msg, msg):
+            for dom in domains:
+                try:
+                    self.installer.enhance(dom, enhancement, options)
+                except errors.PluginEnhancementAlreadyPresent:
+                    logger.warning("Enhancement %s was already set.",
+                            enhancement)
+                except errors.PluginError:
+                    logger.warning("Unable to set enhancement %s for %s",
+                            enhancement, dom)
+                    raise
+
+            self.installer.save("Add enhancement %s" % (enhancement))
+
+    def _recovery_routine_with_msg(self, success_msg):
+        """Calls the installer's recovery routine and prints success_msg
+
+        :param str success_msg: message to show on successful recovery
+
+        """
+        self.installer.recovery_routine()
+        reporter = zope.component.getUtility(interfaces.IReporter)
+        reporter.add_message(success_msg, reporter.HIGH_PRIORITY)
+
+    def _rollback_and_restart(self, success_msg):
+        """Rollback the most recent checkpoint and restart the webserver
+
+        :param str success_msg: message to show on successful rollback
+
+        """
+        logger.critical("Rolling back to previous server configuration...")
+        reporter = zope.component.getUtility(interfaces.IReporter)
+        try:
+            self.installer.rollback_checkpoints()
+            self.installer.restart()
+        except:
+            # TODO: suggest letshelp-letsencrypt here
+            reporter.add_message(
+                "An error occurred and we failed to restore your config and "
+                "restart your server. Please submit a bug report to "
+                "https://github.com/letsencrypt/letsencrypt",
+                reporter.HIGH_PRIORITY)
+            raise
+        reporter.add_message(success_msg, reporter.HIGH_PRIORITY)
 
         :param domains: list of ssl_vhosts
         :type list of str
